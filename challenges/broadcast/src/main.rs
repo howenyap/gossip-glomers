@@ -1,11 +1,12 @@
 use async_trait::async_trait;
 use maelstrom::protocol::{Message, MessageBody};
 use maelstrom::{Node, Result, Runtime, done};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct BroadcastNode {
-    values: Mutex<Vec<u64>>,
+    values: Mutex<HashSet<u64>>,
 }
 
 #[async_trait]
@@ -23,17 +24,19 @@ impl Node for BroadcastNode {
                     return done(runtime, req);
                 };
 
-                self.values.lock().unwrap().push(message);
+                let is_new = self.values.lock().unwrap().insert(message);
 
-                for node_id in runtime.nodes() {
-                    if node_id != runtime.node_id() {
-                        runtime.call_async(
-                            node_id,
-                            serde_json::json!({
-                                "type": "broadcast",
-                                "message": message,
-                            }),
-                        )
+                if is_new {
+                    for node_id in runtime.nodes() {
+                        if node_id != runtime.node_id() {
+                            runtime.call_async(
+                                node_id,
+                                serde_json::json!({
+                                    "type": "broadcast",
+                                    "message": message,
+                                }),
+                            )
+                        }
                     }
                 }
 
@@ -42,7 +45,7 @@ impl Node for BroadcastNode {
 
             "read" => {
                 let mut response = req.body.clone().with_type("read_ok");
-                let messages = self.values.lock().unwrap().clone();
+                let messages: Vec<_> = self.values.lock().unwrap().clone().into_iter().collect();
 
                 response
                     .extra
