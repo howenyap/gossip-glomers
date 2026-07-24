@@ -3,6 +3,8 @@ use maelstrom::protocol::{Message, MessageBody};
 use maelstrom::{Node, Result, Runtime, done};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_context::context::Context;
 
 #[derive(Default)]
 struct BroadcastNode {
@@ -27,15 +29,23 @@ impl Node for BroadcastNode {
                 let is_new = self.values.lock().unwrap().insert(message);
 
                 if is_new {
-                    for node_id in runtime.nodes() {
-                        if node_id != runtime.node_id() {
-                            runtime.call_async(
-                                node_id,
-                                serde_json::json!({
-                                    "type": "broadcast",
-                                    "message": message,
-                                }),
-                            )
+                    for node_id in runtime
+                        .nodes()
+                        .iter()
+                        .filter(|id| id.as_str() != runtime.node_id())
+                    {
+                        loop {
+                            let request =
+                                serde_json::json!({"type": "broadcast", "message": message});
+                            let (ctx, _handle) = Context::with_timeout(Duration::from_millis(500));
+                            let acknowledged = matches!(
+                                runtime.call(ctx, node_id, request).await,
+                                Ok(response) if response.body.typ == "broadcast_ok"
+                            );
+
+                            if acknowledged {
+                                break;
+                            }
                         }
                     }
                 }
