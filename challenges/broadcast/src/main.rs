@@ -2,43 +2,88 @@ use async_trait::async_trait;
 use maelstrom::protocol::{Message, MessageBody};
 use maelstrom::{Node, Result, Runtime, done};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::time::{Instant, timeout_at};
 use tokio_context::context::Context;
+
+const BATCH_DELAY: Duration = Duration::from_millis(50);
+const CHILDREN_COUNT: usize = 3;
 
 #[derive(Default)]
 struct BroadcastNode {
     values: Mutex<HashSet<u64>>,
     propagated: Mutex<HashSet<u64>>,
-    children: Mutex<Vec<String>>,
+    buffer: OnceLock<UnboundedSender<u64>>,
 }
 
 impl BroadcastNode {
-    fn propagate(&self, runtime: &Runtime, message: u64) {
-        if self.propagated.lock().unwrap().insert(message) {
-            let children = self.children.lock().unwrap().clone();
-
-            for child in children {
-                Self::spawn_gossip(runtime, child, message);
-            }
+    fn propagate(&self, message: u64) {
+        if self.propagated.lock().unwrap().insert(message)
+            && let Some(buffer) = self.buffer.get()
+        {
+            buffer.send(message).expect("failed to buffer message");
         }
     }
 
-    fn spawn_gossip(runtime: &Runtime, target: String, message: u64) {
+    fn start_gossip(&self, runtime: &Runtime, root: String, message: u64) {
         let task_runtime = runtime.clone();
 
         runtime.spawn(async move {
             loop {
-                let request = serde_json::json!({"type": "gossip", "message": message});
+                let request = serde_json::json!({"type": "gossip", "messages": [message]});
                 let (ctx, _handle) = Context::with_timeout(Duration::from_millis(500));
 
                 let acknowledged = matches!(
-                    task_runtime.call(ctx, target.clone(), request).await,
+                    task_runtime.call(ctx, root.clone(), request).await,
                     Ok(response) if response.body.typ == "gossip_ok"
                 );
 
                 if acknowledged {
                     break;
+                }
+            }
+        });
+    }
+
+    fn spawn_worker(
+        &self,
+        runtime: &Runtime,
+        children: Vec<String>,
+        mut buffer: UnboundedReceiver<u64>,
+    ) {
+        let worker_runtime = runtime.clone();
+
+        runtime.spawn(async move {
+            while let Some(message) = buffer.recv().await {
+                let deadline = Instant::now() + BATCH_DELAY;
+                let mut batch = vec![message];
+
+                while let Ok(Some(message)) = timeout_at(deadline, buffer.recv()).await {
+                    batch.push(message);
+                }
+
+                for child in &children {
+                    let task_runtime = worker_runtime.clone();
+                    let target = child.clone();
+                    let batch = batch.clone();
+
+                    worker_runtime.spawn(async move {
+                        loop {
+                            let (ctx, _handle) = Context::with_timeout(Duration::from_millis(500));
+                            let request = serde_json::json!({"type": "gossip", "messages": &batch});
+
+                            let acknowledged = matches!(
+                                task_runtime.call(ctx, target.clone(), request).await,
+                                Ok(response) if response.body.typ == "gossip_ok"
+                            );
+
+                            if acknowledged {
+                                break;
+                            }
+                        }
+                    });
                 }
             }
         });
@@ -64,9 +109,9 @@ impl Node for BroadcastNode {
 
                 if is_new && let Some(root) = runtime.nodes().first() {
                     if root == runtime.node_id() {
-                        self.propagate(&runtime, message);
+                        self.propagate(message);
                     } else {
-                        Self::spawn_gossip(&runtime, root.clone(), message);
+                        self.start_gossip(&runtime, root.clone(), message);
                     }
                 }
 
@@ -76,16 +121,18 @@ impl Node for BroadcastNode {
             "gossip" => {
                 let mut response = req.body.clone().with_type("gossip_ok");
 
-                let Some(message) = response
+                let Some(messages) = response
                     .extra
-                    .remove("message")
-                    .and_then(|value| value.as_u64())
+                    .remove("messages")
+                    .and_then(|value| serde_json::from_value::<Vec<u64>>(value).ok())
                 else {
                     return done(runtime, req);
                 };
 
-                self.values.lock().unwrap().insert(message);
-                self.propagate(&runtime, message);
+                for message in messages {
+                    self.values.lock().unwrap().insert(message);
+                    self.propagate(message);
+                }
 
                 runtime.reply(req, response).await
             }
@@ -102,9 +149,7 @@ impl Node for BroadcastNode {
             }
 
             "topology" => {
-                const CHILDREN_COUNT: usize = 3;
-
-                let children = runtime
+                let children: Vec<String> = runtime
                     .nodes()
                     .iter()
                     .position(|node_id| node_id == runtime.node_id())
@@ -116,7 +161,10 @@ impl Node for BroadcastNode {
                     })
                     .unwrap_or_default();
 
-                *self.children.lock().unwrap() = children;
+                let (sender, receiver) = mpsc::unbounded_channel();
+
+                self.spawn_worker(&runtime, children, receiver);
+                self.buffer.set(sender).expect("failed to set buffer");
 
                 let response = MessageBody::new().with_type("topology_ok");
 

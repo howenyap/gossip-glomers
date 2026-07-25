@@ -7,4 +7,5 @@ edition = "2024"
 async-trait = "0.1.91"
 maelstrom-node = "0.1.6"
 serde_json = "1.0.151"
+tokio = { version = "1.53.1", features = ["sync", "time"] }
 tokio-context = "0.1.3"
