@@ -1,0 +1,10 @@
+[package]
+name = "kafka"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1.91"
+maelstrom-node = "0.1.6"
+serde = "1.0.229"
+serde_json = "1.0.151"
