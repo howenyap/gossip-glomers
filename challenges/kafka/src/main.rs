@@ -1,15 +1,21 @@
 use async_trait::async_trait;
+use maelstrom::kv::{KV, Storage, lin_kv};
 use maelstrom::protocol::{Message, MessageBody};
 use maelstrom::{Node, Result, Runtime, done};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tokio_context::context::Context;
 
-#[derive(Default)]
 struct KafkaNode {
-    logs: Mutex<HashMap<String, Vec<u64>>>,
-    committed_offsets: Mutex<HashMap<String, usize>>,
+    store: Storage,
+}
+
+impl KafkaNode {
+    fn new(store: Storage) -> Self {
+        Self { store }
+    }
 }
 
 #[async_trait]
@@ -25,13 +31,29 @@ impl Node for KafkaNode {
                 };
 
                 let offset = {
-                    let mut logs = self.logs.lock().unwrap();
-                    let log = logs.entry(key.to_owned()).or_default();
+                    let storage_key = log_key(key);
 
-                    let offset = log.len();
-                    log.push(msg);
+                    loop {
+                        let (get_ctx, _handle) = Context::new();
+                        let old: Vec<u64> = self
+                            .store
+                            .get(get_ctx, storage_key.clone())
+                            .await
+                            .unwrap_or_default();
 
-                    offset
+                        let offset = old.len();
+                        let (cas_ctx, _handle) = Context::new();
+
+                        let new: Vec<_> = old.iter().copied().chain([msg]).collect();
+                        let result = self
+                            .store
+                            .cas(cas_ctx, storage_key.clone(), old, new, true)
+                            .await;
+
+                        if result.is_ok() {
+                            break offset;
+                        }
+                    }
                 };
 
                 let mut response = MessageBody::new();
@@ -46,27 +68,27 @@ impl Node for KafkaNode {
                     return done(runtime, req);
                 };
 
-                let msgs: HashMap<_, _> = {
-                    let mut logs = self.logs.lock().unwrap();
+                let mut msgs = HashMap::new();
 
-                    offsets
+                for (key, offset) in offsets {
+                    let (get_ctx, _handle) = Context::new();
+                    let log: Vec<u64> = self
+                        .store
+                        .get(get_ctx, log_key(&key))
+                        .await
+                        .unwrap_or_default();
+
+                    let start = offset.min(log.len());
+                    let pairs: Vec<_> = log
                         .iter()
-                        .map(|(key, offset)| {
-                            let log = logs.entry(key.clone()).or_default();
-                            let start = (*offset).min(log.len());
+                        .skip(start)
+                        .copied()
+                        .enumerate()
+                        .map(|(index, message)| (start + index, message))
+                        .collect();
 
-                            let pairs: Vec<_> = log
-                                .iter()
-                                .skip(start)
-                                .copied()
-                                .enumerate()
-                                .map(|(index, message)| (start + index, message))
-                                .collect();
-
-                            (key.clone(), pairs)
-                        })
-                        .collect()
-                };
+                    msgs.insert(key, pairs);
+                }
 
                 let msgs = serde_json::to_value(msgs)?;
 
@@ -82,7 +104,13 @@ impl Node for KafkaNode {
                     return done(runtime, req);
                 };
 
-                self.committed_offsets.lock().unwrap().extend(offsets);
+                for (key, offset) in offsets {
+                    let (put_ctx, _handle) = Context::new();
+
+                    self.store
+                        .put(put_ctx, committed_offset_key(&key), offset)
+                        .await?;
+                }
 
                 runtime.reply(req, MessageBody::new()).await
             }
@@ -92,18 +120,15 @@ impl Node for KafkaNode {
                     return done(runtime, req);
                 };
 
-                let offsets: HashMap<String, usize> = {
-                    let committed_offsets = self.committed_offsets.lock().unwrap();
+                let mut offsets: HashMap<String, usize> = HashMap::new();
 
-                    keys.iter()
-                        .filter_map(|key| {
-                            committed_offsets
-                                .get(key)
-                                .copied()
-                                .map(|offset| (key.clone(), offset))
-                        })
-                        .collect()
-                };
+                for key in keys {
+                    let (get_ctx, _handle) = Context::new();
+
+                    if let Ok(offset) = self.store.get(get_ctx, committed_offset_key(&key)).await {
+                        offsets.insert(key, offset);
+                    }
+                }
 
                 let offsets = serde_json::to_value(offsets)?;
 
@@ -117,15 +142,24 @@ impl Node for KafkaNode {
     }
 }
 
+fn log_key(key: &str) -> String {
+    format!("log/{key}")
+}
+
+fn committed_offset_key(key: &str) -> String {
+    format!("committed_offset/{key}")
+}
+
 fn parse<T: DeserializeOwned>(value: &Value) -> Option<T> {
     serde_json::from_value(value.clone()).ok()
 }
 
 fn main() -> Result<()> {
     Runtime::init(async {
-        Runtime::new()
-            .with_handler(Arc::new(KafkaNode::default()))
-            .run()
-            .await
+        let runtime = Runtime::new();
+        let store = lin_kv(runtime.clone());
+        let node = Arc::new(KafkaNode::new(store));
+
+        runtime.with_handler(node).run().await
     })
 }
